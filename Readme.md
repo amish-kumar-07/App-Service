@@ -98,8 +98,9 @@ POST http://localhost:3000/crawl
 Content-Type: application/json
 
 {
-  "url": "https://example.com",
-  "maxPages": 20
+    "url":"https://amish-14cdca22.delightfulbeach-d3c50c3b.eastus.azurecontainerapps.io/",
+    "maxPages": 10,
+    "projectId":"1"
 }
 ```
 
