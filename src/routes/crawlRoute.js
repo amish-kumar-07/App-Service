@@ -1,48 +1,43 @@
 // src/routes/crawlRoute.js
 
 const express = require('express');
-const { crawlWebsite } = require('../crawler');
+const { crawlWebsite, getBrowserStatus } = require('../crawler');
 const { generateMarkdownReport, generateSimpleSummary } = require('../reports/markdownReport');
 
 const router = express.Router();
 
 /**
  * POST /crawl
- * Main crawling endpoint that processes websites sequentially
+ * Single page processing endpoint with concurrent support
  */
-router.post('/crawl', async (req, res) => {
-  console.log('Crawl request received');
+router.post('/crawl', (req, res) => {
+  console.log('Single page processing request received');
 
   let requestBody;
   try {
     requestBody = req.body;
   } catch (error) {
     return res.status(400).set('Content-Type', 'text/markdown').send(
-      `# Crawl Failed\n\n**Error:** Invalid JSON in request body\n\n## Usage\nPlease provide a valid JSON body:\n\`\`\`json\n{\n  "url": "https://example.com",\n  "maxPages": 50,\n  "crawlDepth": 4\n}\n\`\``
+      `# Page Processing Failed\n\n**Error:** Invalid JSON in request body\n\n## Usage\nPlease provide a valid JSON body:\n\`\`\`json\n{\n  "url": "https://example.com",\n  "projectId": "user123"\n}\n\`\``
     );
   }
 
   const { 
-  url, 
-  maxPages = 50,
-  crawlDepth = 4,
-  crawlSameOriginOnly = true,
-  projectId // ✅ ADDED: Extract projectId from request
-} = requestBody;
+    url, 
+    projectId
+  } = requestBody;
 
-// Validate User ID
-if (!projectId) {
-  return res.status(400).set('Content-Type', 'text/markdown').send(
-    `# Crawl Failed\n\n**Error:** projectId is required\n\n## Usage\nPlease provide a projectId in the request body:\n\`\`\`json\n{\n  "url": "https://example.com",\n  "projectId": "user123",\n  "maxPages": 50,\n  "crawlDepth": 4\n}\n\`\``
-  );
-}
+  // Validate projectId (required for tab management)
+  if (!projectId) {
+    return res.status(400).set('Content-Type', 'text/markdown').send(
+      `# Page Processing Failed\n\n**Error:** projectId is required\n\n## Usage\nPlease provide a projectId in the request body:\n\`\`\`json\n{\n  "url": "https://example.com",\n  "projectId": "user123"\n}\n\`\``
+    );
+  }
 
-
-
-  // Validate required parameters
+  // Validate required URL parameter
   if (!url) {
     return res.status(400).set('Content-Type', 'text/markdown').send(
-      `# Crawl Failed\n\n**Error:** URL is required\n\n## Usage\nPlease provide a valid URL in the request body:\n\`\`\`json\n{\n  "url": "https://example.com",\n  "maxPages": 50,\n  "crawlDepth": 4\n}\n\`\``
+      `# Page Processing Failed\n\n**Error:** URL is required\n\n## Usage\nPlease provide a valid URL in the request body:\n\`\`\`json\n{\n  "url": "https://example.com",\n  "projectId": "${projectId}"\n}\n\`\``
     );
   }
 
@@ -51,166 +46,224 @@ if (!projectId) {
     new URL(url);
   } catch {
     return res.status(400).set('Content-Type', 'text/markdown').send(
-      `# Crawl Failed\n\n**Error:** Invalid URL format\n\n**Provided URL:** \`${url}\`\n\n## Requirements\n- URL must include protocol (http:// or https://)\n- URL must be properly formatted\n\n**Example:** \`https://example.com\``
+      `# Page Processing Failed\n\n**Error:** Invalid URL format\n\n**Provided URL:** \`${url}\`\n\n## Requirements\n- URL must include protocol (http:// or https://)\n- URL must be properly formatted\n\n**Example:** \`https://example.com\``
     );
   }
 
-  // Validate numeric parameters
-  const parsedMaxPages = parseInt(maxPages);
-  const parsedCrawlDepth = parseInt(crawlDepth);
-
-  if (isNaN(parsedMaxPages) || parsedMaxPages < 1 ) {
-    return res.status(400).set('Content-Type', 'text/markdown').send(
-      `# Crawl Failed\n\n**Error:** maxPages must be a number between 1 and 1000\n\n**Provided:** \`${maxPages}\``
-    );
-  }
-
-  if (isNaN(parsedCrawlDepth) || parsedCrawlDepth < 1 ) {
-    return res.status(400).set('Content-Type', 'text/markdown').send(
-      `# Crawl Failed\n\n**Error:** crawlDepth must be a number between 1 and 10\n\n**Provided:** \`${crawlDepth}\``
-    );
-  }
-
-  // Log the crawl parameters for debugging
-  console.log(`Starting crawl with parameters:`, {
+  // Log the processing parameters
+  console.log(`[${projectId}] Starting single page processing:`, {
     url,
-    maxPages: parsedMaxPages,
-    crawlDepth: parsedCrawlDepth,
-    crawlSameOriginOnly
+    timestamp: new Date().toISOString()
   });
 
+  // Process the request asynchronously without blocking other requests
+  processRequestAsync(url, projectId, res);
+});
+
+/**
+ * Async request processor - enables true concurrency
+ */
+async function processRequestAsync(url, projectId, res) {
   let results = [];
 
   try {
-    // Start the sequential crawling process
-    console.log('Initiating sequential crawl...');
+    console.log(`[${projectId}] Initiating concurrent page processing...`);
     
+    // Process single page using concurrent browser architecture
     results = await crawlWebsite({
-      url,
-      maxPages: parsedMaxPages,
-      crawlDepth: parsedCrawlDepth,
-      crawlSameOriginOnly
-    });
+      url
+    }, projectId); // Pass projectId for tab management
 
-    console.log(`Sequential crawl completed: ${results.length} pages processed`);
+    console.log(`[${projectId}] Page processing completed: ${results.length} result`);
 
-    // Generate comprehensive markdown report
+    // Generate comprehensive markdown report (works with single page results)
     const markdownOutput = generateMarkdownReport(url, results);
 
-    // Log summary for server logs
     const summary = generateSimpleSummary(url, results);
-    console.log(`Crawl summary: ${summary}`);
+    console.log(`[${projectId}] Processing summary: ${summary}`);
 
     return res.status(200).set({
       "Content-Type": "text/markdown; charset=utf-8",
       "Cache-Control": "no-cache",
       "X-Total-Pages": results.length.toString(),
       "X-Successful-Pages": results.filter(r => r.status === 'success').length.toString(),
-      "X-Error-Count": results.reduce((sum, r) => sum + (r.errorCount || 0), 0).toString()
+      "X-Error-Count": results.reduce((sum, r) => sum + (r.errorCount || 0), 0).toString(),
+      "X-Project-ID": projectId,
+      "X-Processing-Mode": "concurrent"
     }).send(markdownOutput);
 
   } catch (error) {
-    console.error('Critical error during crawl:', error.message);
-    console.error('Stack trace:', error.stack);
+    console.error(`[${projectId}] Critical error during page processing:`, error.message);
+    console.error(`[${projectId}] Stack trace:`, error.stack);
 
     let errorMessage = error.message;
     let suggestions = '';
 
     // Provide specific error handling suggestions based on error type
     if (error.message.includes('timeout') || error.message.includes('Navigation timeout')) {
-      suggestions = `\n\n## Possible Solutions\n- The website may be slow or unresponsive\n- Try reducing the number of pages to crawl\n- Check if the website is accessible from your browser`;
+      suggestions = `\n\n## Possible Solutions\n- The website may be slow or unresponsive\n- Check if the website is accessible from your browser`;
     } else if (error.message.includes('net::ERR_') || error.message.includes('network')) {
       suggestions = `\n\n## Possible Solutions\n- Check your internet connection\n- Verify the URL is correct and accessible\n- The website may be blocking automated requests`;
     } else if (error.message.includes('Browser') || error.message.includes('Chrome') || error.message.includes('Puppeteer')) {
       suggestions = `\n\n## Possible Solutions\n- Browser initialization failed\n- Chrome may not be properly installed\n- Check Docker configuration and Chrome dependencies`;
     } else if (error.message.includes('Invalid URL')) {
       suggestions = `\n\n## Possible Solutions\n- Ensure the URL includes the protocol (https://)\n- Check for typos in the URL\n- Verify the URL is accessible in a regular browser`;
+    } else if (error.message.includes('ProjectId') || error.message.includes('Tab')) {
+      suggestions = `\n\n## Possible Solutions\n- Browser tab management failed\n- Try again in a few moments\n- Check if high concurrent load is affecting processing`;
     }
 
-    // Generate report even for critical failures if we have partial results
+    // Generate report even for failures if we have partial results
     let reportContent = '';
     if (results && results.length > 0) {
       try {
         reportContent = generateMarkdownReport(url, results);
-        reportContent += `\n\n---\n## Critical Error During Crawl\n\n**Error:** ${errorMessage}\n**Timestamp:** ${new Date().toISOString()}\n\n**Note:** The above results were collected before the critical error occurred.${suggestions}`;
+        reportContent += `\n\n---\n## Critical Error During Processing\n\n**Error:** ${errorMessage}\n**Timestamp:** ${new Date().toISOString()}\n\n**Note:** The above results were collected before the critical error occurred.${suggestions}`;
         
         // Return partial success with results
         return res.status(200).set({
           "Content-Type": "text/markdown; charset=utf-8",
           "X-Partial-Results": "true",
-          "X-Total-Pages": results.length.toString()
+          "X-Total-Pages": results.length.toString(),
+          "X-Project-ID": projectId
         }).send(reportContent);
         
       } catch (reportError) {
-        console.error('Failed to generate report from partial results:', reportError.message);
-        reportContent = `# Crawl Partially Completed\n\n**Error:** ${errorMessage}\n\n**URL:** ${url}\n**Timestamp:** ${new Date().toISOString()}\n\n**Partial Results:** ${results.length} pages were processed before the critical error occurred.\n\nReport generation failed, but crawl data was collected.${suggestions}`;
+        console.error(`[${projectId}] Failed to generate report from partial results:`, reportError.message);
+        reportContent = `# Page Processing Partially Completed\n\n**Error:** ${errorMessage}\n\n**URL:** ${url}\n**Project ID:** ${projectId}\n**Timestamp:** ${new Date().toISOString()}\n\n**Partial Results:** ${results.length} result was processed before the critical error occurred.\n\nReport generation failed, but processing data was collected.${suggestions}`;
         
         return res.status(207).set({
           "Content-Type": "text/markdown; charset=utf-8",
-          "X-Partial-Results": "true"
+          "X-Partial-Results": "true",
+          "X-Project-ID": projectId
         }).send(reportContent);
       }
     } else {
       // No results collected
-      reportContent = `# Crawl Failed\n\n**Error:** ${errorMessage}\n\n**URL:** ${url}\n**Timestamp:** ${new Date().toISOString()}\n\n**Results:** No pages could be processed due to the critical error.${suggestions}\n\n---\n\n*If this error persists, please check the website accessibility and try again with different parameters.*`;
+      reportContent = `# Page Processing Failed\n\n**Error:** ${errorMessage}\n\n**URL:** ${url}\n**Project ID:** ${projectId}\n**Timestamp:** ${new Date().toISOString()}\n\n**Results:** The page could not be processed due to the critical error.${suggestions}\n\n---\n\n*If this error persists, please check the website accessibility and try again.*`;
       
       return res.status(500).set({
-        "Content-Type": "text/markdown; charset=utf-8"
+        "Content-Type": "text/markdown; charset=utf-8",
+        "X-Project-ID": projectId
       }).send(reportContent);
     }
+  }
+}
+
+/**
+ * GET /status
+ * Browser status endpoint for monitoring concurrent processing
+ */
+router.get('/status', (req, res) => {
+  try {
+    const browserStatus = getBrowserStatus();
+    
+    return res.status(200).json({
+      ...browserStatus,
+      timestamp: new Date().toISOString(),
+      mode: 'concurrent-processing',
+      concurrentCapable: true
+    });
+  } catch (error) {
+    console.error('Status check error:', error.message);
+    return res.status(500).json({
+      error: 'Failed to get browser status',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
   }
 });
 
 /**
- * GET /crawl - Show usage information
+ * POST /batch
+ * Optional batch endpoint for explicit concurrent processing
+ * (For testing concurrent capabilities)
  */
-router.get('/crawl', (req, res) => {
-  res.json({
-    endpoint: '/crawl',
-    method: 'POST',
-    description: 'Sequential web crawler that processes one page at a time to prevent memory leaks',
-   parameters: {
-  url: {
-    type: 'string',
-    required: true,
-    description: 'The URL to start crawling from',
-    example: 'https://example.com'
-  },
-  projectId: { // ✅ ADDED
-    type: 'string',
-    required: true,
-    description: 'Unique identifier for the user/session',
-    example: 'user123'
-  },
-  // ...
+router.post('/batch', (req, res) => {
+  console.log('Batch processing request received');
 
-    example: {
-  method: 'POST',
-  url: '/crawl',
-  headers: {
-    'Content-Type': 'application/json'
-  },
-  body: {
-    url: 'https://example.com',
-    projectId: 'user123', // ✅ ADDED
-    maxPages: 25,
-    crawlDepth: 3,
-    crawlSameOriginOnly: true
+  let requestBody;
+  try {
+    requestBody = req.body;
+  } catch (error) {
+    return res.status(400).set('Content-Type', 'application/json').send({
+      error: 'Invalid JSON in request body',
+      message: 'Please provide a valid JSON body with requests array'
+    });
   }
-},
-    response: {
-      contentType: 'text/markdown',
-      description: 'Detailed markdown report with error analysis and performance insights'
-    },
-    features: [
-      'Sequential processing (one page at a time)',
-      'Memory leak prevention',
-      'Error deduplication',
-      'Performance analysis',
-      'Comprehensive error tracking',
-      'Link extraction and depth-based crawling'
-    ]
-  }});
+
+  const { requests } = requestBody;
+
+  // Validate requests array
+  if (!Array.isArray(requests) || requests.length === 0) {
+    return res.status(400).set('Content-Type', 'application/json').send({
+      error: 'Requests array is required',
+      message: 'Please provide an array of requests with url and projectId'
+    });
+  }
+
+  // Validate each request
+  for (let i = 0; i < requests.length; i++) {
+    const request = requests[i];
+    if (!request.url || !request.projectId) {
+      return res.status(400).set('Content-Type', 'application/json').send({
+        error: `Invalid request at index ${i}`,
+        message: 'Each request must have url and projectId'
+      });
+    }
+
+    try {
+      new URL(request.url);
+    } catch {
+      return res.status(400).set('Content-Type', 'application/json').send({
+        error: `Invalid URL at index ${i}`,
+        message: `URL must be properly formatted: ${request.url}`
+      });
+    }
+  }
+
+  console.log(`Starting batch processing of ${requests.length} requests`);
+
+  // Process batch request asynchronously
+  processBatchAsync(requests, res);
 });
+
+/**
+ * Async batch processor for testing concurrent capabilities
+ */
+async function processBatchAsync(requests, res) {
+  try {
+    const { crawlWebsiteConcurrent } = require('../crawler');
+    
+    console.log(`Processing ${requests.length} requests concurrently...`);
+    
+    const results = await crawlWebsiteConcurrent(requests);
+    
+    console.log(`Batch processing completed: ${results.length} results`);
+
+    // Group results by success/failure
+    const successful = results.filter(r => r.status === 'success').length;
+    const failed = results.filter(r => r.status === 'error').length;
+
+    return res.status(200).json({
+      success: true,
+      totalRequests: requests.length,
+      successfulRequests: successful,
+      failedRequests: failed,
+      results: results,
+      timestamp: new Date().toISOString(),
+      processingMode: 'concurrent-batch'
+    });
+
+  } catch (error) {
+    console.error('Batch processing error:', error.message);
+    
+    return res.status(500).json({
+      success: false,
+      error: 'Batch processing failed',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+}
 
 module.exports = router;

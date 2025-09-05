@@ -1,332 +1,358 @@
-const { Cluster } = require('puppeteer-cluster');
-const { processSinglePageTask } = require('./pageHandler');
-const { normalizeUrl, logProgress } = require('../utils/logger');
+const puppeteer = require('puppeteer');
+const { processSinglePage } = require('./pageHandler');
+const { logWithContext, logError } = require('../utils/logger');
 
 /**
- * Initialize Puppeteer Cluster optimized for Azure Basic Plan
+ * Shared Browser Manager - One browser for all users with concurrent processing
+ * Each projectId gets its own tab processed in parallel
  */
-const initializeCluster = async () => {
-  console.log('Initializing Puppeteer Cluster for Azure Basic Plan...');
-  
-  // Conservative Chrome args for Azure Basic Plan
-  const chromeArgs = [
-    '--no-sandbox',
-    '--disable-setuid-sandbox',
-    '--disable-dev-shm-usage',
-    '--disable-gpu',
-    '--no-first-run',
-    '--no-zygote',
-    '--single-process', // Critical for Basic Plan
-    '--disable-background-timer-throttling',
-    '--disable-backgrounding-occluded-windows',
-    '--disable-renderer-backgrounding',
-    '--disable-features=TranslateUI,VizDisplayCompositor',
-    '--disable-extensions',
-    '--disable-default-apps',
-    '--disable-plugins',
-    '--disable-background-networking',
-    '--disable-crash-reporter',
-    '--disable-logging',
-    '--log-level=3',
-    '--no-default-browser-check',
-    '--ignore-certificate-errors',
-    '--ignore-ssl-errors',
-    '--disable-web-security',
-    '--memory-pressure-off',
-    '--max_old_space_size=512', // Limit memory for Basic Plan
-    '--disable-background-mode',
-    '--disable-default-apps',
-    '--disable-hang-monitor'
-  ];
+class SharedBrowserManager {
+  constructor() {
+    this.browser = null;
+    this.activeTabs = new Map(); // projectId -> page instance
+    this.isInitializing = false;
+    this.initPromise = null;
+    this.activeRequests = new Set(); // Track active processing requests
+  }
 
-  let cluster;
-  try {
-    // Very conservative settings for Azure Basic Plan
-    cluster = await Cluster.launch({
-      concurrency: Cluster.CONCURRENCY_PAGE,
-      maxConcurrency: 10, 
-      timeout: 40000, // Shorter timeout
-      retryLimit: 0, // No retries to save resources
-      retryDelay: 1000,
-      skipDuplicateUrls: true,
-      sameDomainDelay: 1000, // Add delay between requests
-      puppeteerOptions: {
+  /**
+   * Initialize the shared browser instance
+   */
+  async initializeBrowser() {
+    if (this.browser && !this.browser.disconnected) {
+      return this.browser;
+    }
+
+    if (this.isInitializing) {
+      return this.initPromise;
+    }
+
+    this.isInitializing = true;
+    
+    try {
+      console.log('Initializing shared browser for Azure Basic Plan...');
+      
+      // Optimized Chrome args for Azure Basic Plan
+      const chromeArgs = [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--no-first-run',
+        '--no-zygote',
+        '--single-process',
+        '--disable-background-timer-throttling',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--disable-features=TranslateUI,VizDisplayCompositor',
+        '--disable-extensions',
+        '--disable-default-apps',
+        '--disable-plugins',
+        '--disable-background-networking',
+        '--disable-crash-reporter',
+        '--disable-logging',
+        '--log-level=3',
+        '--no-default-browser-check',
+        '--ignore-certificate-errors',
+        '--ignore-ssl-errors',
+        '--disable-web-security',
+        '--memory-pressure-off',
+        '--max_old_space_size=512',
+        '--disable-background-mode',
+        '--disable-hang-monitor'
+      ];
+
+      this.initPromise = puppeteer.launch({
         headless: true,
         args: chromeArgs,
         timeout: 30000,
-        protocolTimeout: 40000,
-        dumpio: false,
         ignoreDefaultArgs: ['--enable-automation'],
         executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome-stable'
-      }
-    });
-
-    console.log('Puppeteer Cluster initialized successfully');
-    console.log(`Max concurrency: ${cluster.maxConcurrency}`);
-    
-    // Define the task with error handling
-    await cluster.task(async ({ page, data }) => {
-      try {
-        return await processSinglePageTask({ page, data });
-      } catch (error) {
-        console.error(`Task error for ${data.url}:`, error.message);
-        return {
-          url: data.url,
-          status: 'failed',
-          errorCount: 1,
-          logs: [{
-            type: 'task-error',
-            message: `Task failed: ${error.message}`,
-            timestamp: new Date().toISOString(),
-            pageUrl: data.url
-          }],
-          depth: data.depth || 0,
-          extractedLinks: [],
-          navigationSuccessful: false
-        };
-      }
-    });
-    
-    return cluster;
-    
-  } catch (error) {
-    console.error('Failed to initialize cluster:', error.message);
-    if (cluster) {
-      try {
-        await cluster.close();
-      } catch (closeError) {
-        console.error('Error closing failed cluster:', closeError.message);
-      }
-    }
-    throw new Error(`Cluster initialization failed: ${error.message}`);
-  }
-};
-
-/**
- * Memory-conscious crawler for Azure Basic Plan
- */
-const crawlWithCluster = async (
-  cluster,
-  startUrl,
-  maxPages,
-  crawlDepth,
-  crawlSameOriginOnly
-) => {
-  const results = [];
-  const visitedUrls = new Set();
-  const failedUrls = new Set();
-  const pendingUrls = [{ url: startUrl, depth: 0 }];
-  let completedCount = 0;
-
-  console.log(`Starting crawl: ${startUrl} (maxPages=${maxPages}, depth=${crawlDepth})`);
-
-  let baseOrigin;
-  try {
-    baseOrigin = new URL(startUrl).origin;
-  } catch (error) {
-    throw new Error(`Invalid start URL: ${startUrl}`);
-  }
-
-  // Process URLs sequentially for Basic Plan stability
-  while (pendingUrls.length > 0 && completedCount < maxPages) {
-    const urlItem = pendingUrls.shift();
-    if (!urlItem) break;
-
-    let normalizedUrl;
-    try {
-      normalizedUrl = normalizeUrl(urlItem.url);
-    } catch (error) {
-      console.log(`Skipping invalid URL: ${urlItem.url}`);
-      continue;
-    }
-
-    // Skip if already processed
-    if (visitedUrls.has(normalizedUrl) || failedUrls.has(normalizedUrl)) {
-      continue;
-    }
-
-    // Validate URL
-    try {
-      const urlObj = new URL(urlItem.url);
-      
-      if (!['http:', 'https:'].includes(urlObj.protocol)) {
-        continue;
-      }
-
-      if (crawlSameOriginOnly && urlObj.origin !== baseOrigin) {
-        continue;
-      }
-
-      // Skip non-HTML resources
-      const pathname = urlObj.pathname.toLowerCase();
-      const skipPatterns = [
-        /\.(pdf|zip|exe|doc|docx|xls|xlsx|ppt|pptx|mp3|mp4|avi|mov|wmv|flv|jpg|jpeg|png|gif|svg|ico|css|js|xml|json|txt|csv)$/,
-        /\/(api|ajax|json|xml|rss|feed|download|file|attachment)\//,
-        /\/(admin|login|logout|register|signup|signin)\//
-      ];
-
-      if (skipPatterns.some(pattern => pattern.test(pathname))) {
-        continue;
-      }
-
-    } catch (urlError) {
-      console.log(`Invalid URL format: ${urlItem.url}`);
-      continue;
-    }
-
-    visitedUrls.add(normalizedUrl);
-    completedCount++;
-
-    try {
-      logProgress(completedCount, maxPages, urlItem.url, urlItem.depth);
-
-      // Execute with comprehensive error handling
-      const taskData = {
-        url: urlItem.url,
-        depth: urlItem.depth,
-        startUrl: startUrl,
-        crawlSameOriginOnly: crawlSameOriginOnly,
-        maxPages: maxPages,
-        crawlDepth: crawlDepth
-      };
-
-      let result;
-      try {
-        result = await cluster.execute(taskData);
-      } catch (executeError) {
-        console.error(`Execution failed for ${urlItem.url}:`, executeError.message);
-        result = {
-          url: urlItem.url,
-          status: 'failed',
-          errorCount: 1,
-          logs: [{
-            type: 'execution-error',
-            message: `Execution failed: ${executeError.message}`,
-            timestamp: new Date().toISOString(),
-            pageUrl: urlItem.url
-          }],
-          depth: urlItem.depth,
-          extractedLinks: [],
-          navigationSuccessful: false
-        };
-      }
-
-      if (!result) {
-        console.error(`No result returned for ${urlItem.url}`);
-        result = {
-          url: urlItem.url,
-          status: 'failed',
-          errorCount: 1,
-          logs: [{
-            type: 'no-result-error',
-            message: 'No result returned from cluster task',
-            timestamp: new Date().toISOString(),
-            pageUrl: urlItem.url
-          }],
-          depth: urlItem.depth,
-          extractedLinks: [],
-          navigationSuccessful: false
-        };
-      }
-
-      results.push(result);
-
-      // Add new links if successful and we need more pages
-      if (result.navigationSuccessful && 
-          result.extractedLinks && 
-          result.extractedLinks.length > 0 &&
-          urlItem.depth < crawlDepth - 1 && 
-          maxPages > 1 &&
-          completedCount < maxPages) {
-        
-        const newLinks = result.extractedLinks
-          .slice(0, Math.min(20, maxPages - completedCount)) // Limit new links
-          .map(link => {
-            try {
-              return normalizeUrl(link);
-            } catch {
-              return null;
-            }
-          })
-          .filter(link => link !== null)
-          .filter(link => !visitedUrls.has(link))
-          .filter(link => !failedUrls.has(link))
-          .filter(link => {
-            try {
-              const linkObj = new URL(link);
-              return !crawlSameOriginOnly || linkObj.origin === baseOrigin;
-            } catch {
-              return false;
-            }
-          })
-          .map(link => ({ url: link, depth: urlItem.depth + 1 }));
-        
-        if (newLinks.length > 0) {
-          pendingUrls.push(...newLinks);
-          console.log(`Added ${newLinks.length} new links at depth ${urlItem.depth + 1}`);
-        }
-      } else if (!result.navigationSuccessful) {
-        failedUrls.add(normalizedUrl);
-      }
-
-    } catch (processingError) {
-      console.error(`Processing error for ${urlItem.url}:`, processingError.message);
-      failedUrls.add(normalizedUrl);
-      
-      results.push({
-        url: urlItem.url,
-        status: 'failed',
-        errorCount: 1,
-        logs: [{
-          type: 'processing-error',
-          message: `Processing failed: ${processingError.message}`,
-          timestamp: new Date().toISOString(),
-          pageUrl: urlItem.url,
-          stack: processingError.stack
-        }],
-        depth: urlItem.depth,
-        extractedLinks: [],
-        navigationSuccessful: false
       });
-    }
 
-    // Memory management: clear old results periodically
-    if (results.length > 100) {
-      console.log(`Trimming results for memory management`);
-      // Keep only recent results
-      results.splice(0, results.length - 50);
-    }
+      this.browser = await this.initPromise;
+      
+      console.log('Shared browser initialized successfully');
+      console.log(`Browser version: ${await this.browser.version()}`);
 
-    // Progress logging
-    if (completedCount % 3 === 0) {
-      const successful = results.filter(r => r.status === 'success').length;
-      const failed = results.filter(r => r.status === 'failed').length;
-      console.log(`Progress: ${completedCount}/${maxPages} pages processed (${successful} successful, ${failed} failed)`);
-    }
+      // Handle browser disconnect
+      this.browser.on('disconnected', () => {
+        console.warn('Browser disconnected, clearing state');
+        this.browser = null;
+        this.activeTabs.clear();
+        this.activeRequests.clear();
+        this.isInitializing = false;
+        this.initPromise = null;
+      });
 
-    // Add delay between requests for Basic Plan
-    if (pendingUrls.length > 0) {
-      await new Promise(resolve => setTimeout(resolve, 500));
+      this.isInitializing = false;
+      return this.browser;
+
+    } catch (error) {
+      this.isInitializing = false;
+      this.initPromise = null;
+      console.error('Failed to initialize shared browser:', error.message);
+      throw new Error(`Browser initialization failed: ${error.message}`);
     }
   }
 
-  console.log(`Crawl completed: ${results.length} pages processed`);
-  return results;
-};
+  /**
+   * Create a new tab for concurrent processing
+   */
+  async createProjectTab(projectId) {
+    if (!projectId) {
+      throw new Error('ProjectId is required');
+    }
+
+    // Ensure browser is ready
+    await this.initializeBrowser();
+
+    if (!this.browser || this.browser.disconnected) {
+      throw new Error('Browser is not available');
+    }
+
+    try {
+      // Create new tab for project
+      const page = await this.browser.newPage();
+      
+      if (!page) {
+        throw new Error('Failed to create new tab');
+      }
+
+      // Store tab reference
+      this.activeTabs.set(projectId, page);
+      
+      logWithContext(`project:${projectId}`, `Created new tab (total active: ${this.activeTabs.size})`);
+      
+      return page;
+
+    } catch (error) {
+      console.error(`Failed to create tab for project ${projectId}:`, error.message);
+      throw new Error(`Tab creation failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * Close tab for a specific project
+   */
+  async closeProjectTab(projectId) {
+    if (!projectId || !this.activeTabs.has(projectId)) {
+      return;
+    }
+
+    try {
+      const page = this.activeTabs.get(projectId);
+      
+      if (page && !page.isClosed()) {
+        await page.close();
+        logWithContext(`project:${projectId}`, 'Tab closed successfully');
+      }
+      
+      this.activeTabs.delete(projectId);
+      logWithContext(`project:${projectId}`, `Tab cleanup completed (remaining: ${this.activeTabs.size})`);
+
+    } catch (error) {
+      console.error(`Error closing tab for project ${projectId}:`, error.message);
+      // Still remove from active tabs even if close failed
+      this.activeTabs.delete(projectId);
+    }
+  }
+
+  /**
+   * Process single page for a project with concurrent support
+   */
+  async processPage(url, projectId) {
+    if (!url || !projectId) {
+      throw new Error('URL and projectId are required');
+    }
+
+    // Track this request as active
+    this.activeRequests.add(projectId);
+
+    let page = null;
+    
+    try {
+      // Create dedicated tab for this project (no reuse for concurrency)
+      page = await this.createProjectTab(projectId);
+      
+      // Process the single page
+      const result = await processSinglePage(page, url, projectId);
+      
+      return result;
+
+    } catch (error) {
+      logError(`project:${projectId}`, error, { url });
+      throw error;
+    } finally {
+      // Always clean up the tab after processing
+      try {
+        await this.closeProjectTab(projectId);
+      } catch (cleanupError) {
+        console.error(`Cleanup error for ${projectId}:`, cleanupError.message);
+      }
+      
+      // Remove from active requests
+      this.activeRequests.delete(projectId);
+    }
+  }
+
+  /**
+   * Process multiple pages concurrently
+   */
+  async processPagesConcurrently(requests) {
+    if (!Array.isArray(requests) || requests.length === 0) {
+      return [];
+    }
+
+    console.log(`Starting concurrent processing of ${requests.length} requests`);
+
+    // Process all requests in parallel using Promise.allSettled
+    const processingPromises = requests.map(({ url, projectId }) => {
+      return this.processPage(url, projectId).catch(error => {
+        // Return error result instead of throwing to maintain isolation
+        return {
+          url,
+          status: 'error',
+          error: error.message,
+          content: '',
+          metadata: {
+            title: 'Processing Failed',
+            timestamp: new Date().toISOString()
+          },
+          timing: {
+            start: new Date().toISOString(),
+            end: new Date().toISOString(),
+            duration: 0
+          }
+        };
+      });
+    });
+
+    // Wait for all requests to complete (success or failure)
+    const results = await Promise.allSettled(processingPromises);
+
+    console.log(`Concurrent processing completed: ${requests.length} requests processed`);
+
+    // Extract values from settled promises
+    return results.map((result, index) => {
+      const { url, projectId } = requests[index];
+      
+      if (result.status === 'fulfilled') {
+        return result.value;
+      } else {
+        // Handle any unexpected promise rejections
+        return {
+          url,
+          status: 'error',
+          error: result.reason?.message || 'Unknown processing error',
+          content: '',
+          metadata: {
+            title: 'Processing Failed',
+            timestamp: new Date().toISOString()
+          },
+          timing: {
+            start: new Date().toISOString(),
+            end: new Date().toISOString(),
+            duration: 0
+          }
+        };
+      }
+    });
+  }
+
+  /**
+   * Get browser status
+   */
+  getStatus() {
+    return {
+      browserActive: !!(this.browser && !this.browser.disconnected),
+      activeTabs: this.activeTabs.size,
+      activeRequests: this.activeRequests.size,
+      isInitializing: this.isInitializing,
+      tabProjects: Array.from(this.activeTabs.keys()),
+      requestProjects: Array.from(this.activeRequests)
+    };
+  }
+
+  /**
+   * Clean up all tabs and browser
+   */
+  async cleanup() {
+    console.log('Starting browser cleanup...');
+    
+    // Close all active tabs
+    const tabClosePromises = [];
+    for (const [projectId, page] of this.activeTabs) {
+      tabClosePromises.push(
+        this.closeProjectTab(projectId).catch(error => 
+          console.error(`Error closing tab for ${projectId}:`, error.message)
+        )
+      );
+    }
+    
+    await Promise.allSettled(tabClosePromises);
+    
+    // Close browser
+    if (this.browser && !this.browser.disconnected) {
+      try {
+        await this.browser.close();
+        console.log('Shared browser closed successfully');
+      } catch (error) {
+        console.error('Error closing browser:', error.message);
+      }
+    }
+    
+    // Reset state
+    this.browser = null;
+    this.activeTabs.clear();
+    this.activeRequests.clear();
+    this.isInitializing = false;
+    this.initPromise = null;
+    
+    console.log('Browser cleanup completed');
+  }
+
+  /**
+   * Force restart browser (recovery mechanism)
+   */
+  async restartBrowser() {
+    console.log('Restarting shared browser...');
+    
+    await this.cleanup();
+    
+    // Force garbage collection if available
+    if (global.gc) {
+      try {
+        global.gc();
+      } catch (gcError) {
+        // Ignore GC errors
+      }
+    }
+    
+    // Small delay before restart
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    
+    await this.initializeBrowser();
+    
+    console.log('Browser restart completed');
+  }
+}
+
+// Create singleton instance
+const browserManager = new SharedBrowserManager();
 
 /**
- * Main crawl function with enhanced error handling
+ * Main crawl function - now supports concurrent processing
  */
-const crawlWebsite = async (options) => {
-  const {
-    url,
-    maxPages = 1,
-    crawlDepth = 2,
-    crawlSameOriginOnly = true
-  } = options || {};
+const crawlWebsite = async (options, projectId) => {
+  const { url } = options || {};
 
   if (!url) {
     throw new Error('URL is required');
+  }
+
+  if (!projectId) {
+    throw new Error('ProjectId is required');
   }
 
   // Validate URL
@@ -339,80 +365,115 @@ const crawlWebsite = async (options) => {
     throw new Error(`Invalid URL: ${error.message}`);
   }
 
-  // Validate parameters
-  const validatedMaxPages = Math.min(Math.max(1, parseInt(maxPages) || 1), 50); // Limit for Basic Plan
-  const validatedDepth = Math.min(Math.max(1, parseInt(crawlDepth) || 2), 5); // Limit depth
-
-  console.log(`Starting crawl with validated params: maxPages=${validatedMaxPages}, depth=${validatedDepth}`);
-
-  let cluster = null;
-  let results = [];
+  console.log(`[${projectId}] Processing single page: ${url}`);
 
   try {
-    cluster = await initializeCluster();
+    // Process single page using shared browser with concurrent support
+    const result = await browserManager.processPage(url, projectId);
     
-    // Test cluster connectivity
-    try {
-      const testResult = await cluster.execute({ 
-        url: 'about:blank', 
-        test: true,
-        maxPages: 1,
-        crawlDepth: 1
-      });
-      if (testResult && testResult.status === 'test') {
-        console.log('Cluster connectivity verified');
-      }
-    } catch (testError) {
-      console.warn('Cluster test failed:', testError.message);
-      // Continue anyway as test might fail but real crawl could work
-    }
-
-    results = await crawlWithCluster(
-      cluster,
-      url,
-      validatedMaxPages,
-      validatedDepth,
-      crawlSameOriginOnly
-    );
-
-    return results;
+    console.log(`[${projectId}] Page processing completed: ${result.status}`);
+    
+    // Return as array for compatibility with existing report generation
+    return [result];
 
   } catch (error) {
-    console.error('Critical error in crawlWebsite:', error.message);
-    console.error('Error stack:', error.stack);
+    console.error(`[${projectId}] Critical error during page processing:`, error.message);
     
-    // Return partial results if available
-    if (results && results.length > 0) {
-      console.log(`Returning ${results.length} partial results due to error`);
-      return results;
+    // Attempt browser recovery on critical errors
+    if (error.message.includes('Browser') || 
+        error.message.includes('Target closed') ||
+        error.message.includes('Session closed')) {
+      
+      console.log(`[${projectId}] Attempting browser recovery...`);
+      try {
+        await browserManager.restartBrowser();
+      } catch (recoveryError) {
+        console.error(`[${projectId}] Browser recovery failed:`, recoveryError.message);
+      }
     }
     
     throw error;
-  } finally {
-    if (cluster) {
-      try {
-        console.log('Closing cluster...');
-        await cluster.idle();
-        await cluster.close();
-        console.log('Cluster closed successfully');
-      } catch (closeError) {
-        console.error('Error closing cluster:', closeError.message);
-        // Don't throw here, just log
-      }
-    }
-    
-    // Force garbage collection if available (helps with Basic Plan memory)
-    if (global.gc) {
-      try {
-        global.gc();
-      } catch (gcError) {
-        // Ignore GC errors
-      }
-    }
   }
 };
 
+/**
+ * Concurrent crawl function for batch processing
+ */
+const crawlWebsiteConcurrent = async (requests) => {
+  if (!Array.isArray(requests) || requests.length === 0) {
+    throw new Error('Requests array is required');
+  }
+
+  // Validate all requests
+  for (const request of requests) {
+    const { url, projectId } = request;
+    
+    if (!url || !projectId) {
+      throw new Error('Each request must have url and projectId');
+    }
+
+    try {
+      const urlObj = new URL(url);
+      if (!['http:', 'https:'].includes(urlObj.protocol)) {
+        throw new Error(`Invalid URL protocol: ${url}`);
+      }
+    } catch (error) {
+      throw new Error(`Invalid URL in request: ${error.message}`);
+    }
+  }
+
+  console.log(`Starting concurrent processing of ${requests.length} pages`);
+
+  try {
+    // Process all pages concurrently
+    const results = await browserManager.processPagesConcurrently(requests);
+    
+    console.log(`Concurrent processing completed: ${results.length} results`);
+    
+    return results;
+
+  } catch (error) {
+    console.error('Critical error during concurrent processing:', error.message);
+    
+    // Attempt browser recovery on critical errors
+    if (error.message.includes('Browser') || 
+        error.message.includes('Target closed') ||
+        error.message.includes('Session closed')) {
+      
+      console.log('Attempting browser recovery after concurrent processing error...');
+      try {
+        await browserManager.restartBrowser();
+      } catch (recoveryError) {
+        console.error('Browser recovery failed:', recoveryError.message);
+      }
+    }
+    
+    throw error;
+  }
+};
+
+/**
+ * Health check function
+ */
+const getBrowserStatus = () => {
+  return browserManager.getStatus();
+};
+
+/**
+ * Graceful shutdown
+ */
+const shutdown = async () => {
+  await browserManager.cleanup();
+};
+
+// Handle process termination
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+process.on('SIGQUIT', shutdown);
+
 module.exports = {
   crawlWebsite,
-  initializeCluster
+  crawlWebsiteConcurrent,
+  getBrowserStatus,
+  shutdown
 };

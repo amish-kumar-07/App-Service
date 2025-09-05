@@ -1,24 +1,30 @@
 // src/reports/markdownReport.js
 
 /**
- * Clean Markdown report generation with error categorization and deduplication
- * Simplified: only includes error, pageerror, javascript-error, and warning.
+ * Generate markdown reports for single page processing results
+ * Simplified for the new shared browser, single-page architecture
  */
 
 /**
- * Generate a comprehensive markdown report from crawl results
- * @param {string} baseUrl - The base URL that was crawled
- * @param {Array} results - Array of page results from the crawl
+ * Generate a comprehensive markdown report from single page results
+ * @param {string} baseUrl - The URL that was processed
+ * @param {Array} results - Array containing single page result
  * @returns {string} Formatted markdown report
  */
 const generateMarkdownReport = (baseUrl, results) => {
   if (!results || !Array.isArray(results)) {
-    return `# Crawl Report\n\n**Error:** Invalid results provided\n**Base URL:** ${baseUrl}\n**Timestamp:** ${new Date().toISOString()}`;
+    return `# Web Crawl Report\n\n**Error:** Invalid results provided\n**Base URL:** ${baseUrl}\n**Timestamp:** ${new Date().toISOString()}`;
   }
 
-  const allLogs = results.flatMap(r => r.logs || []);
+  // Single page processing should only have one result
+  const result = results[0];
+  if (!result) {
+    return `# Web Crawl Report\n\n**Error:** No results provided\n**Base URL:** ${baseUrl}\n**Timestamp:** ${new Date().toISOString()}`;
+  }
 
-  // ✅ Only include selected error categories
+  const allLogs = result.logs || [];
+
+  // Filter for only specified error types
   const errorLogs = allLogs.filter(log =>
     [
       'error',
@@ -30,81 +36,66 @@ const generateMarkdownReport = (baseUrl, results) => {
     log.message.trim() !== '{}'
   );
 
-  // Remove duplicate error logs using Set with a composite key
+  // Remove duplicate error logs
   const uniqueErrorLogs = [];
   const seenErrors = new Set();
   
   errorLogs.forEach(log => {
-    const errorKey = `${log.type}:${log.message}:${log.pageUrl || ''}`;
+    const errorKey = `${log.type}:${log.message}`;
     if (!seenErrors.has(errorKey)) {
       seenErrors.add(errorKey);
       uniqueErrorLogs.push(log);
     }
   });
 
-  const successfulPages = results.filter(r => r.status === 'success').length;
-  const partialSuccessPages = results.filter(r => r.status === 'partial-success').length;
-  const failedPages = results.length - successfulPages - partialSuccessPages;
-
-  const successfulResults = results.filter(r => r.status === 'success' && r.loadTime);
-  const averageLoadTime = successfulResults.length > 0 
-    ? Math.round(successfulResults.reduce((sum, r) => sum + r.loadTime, 0) / successfulResults.length)
-    : 0;
-
-  let reportContent = buildReportHeader(
-    baseUrl,
-    results.length,
-    successfulPages,
-    partialSuccessPages,
-    failedPages,
-    uniqueErrorLogs.length,
-    averageLoadTime
-  );
+  let reportContent = buildWebCrawlReportHeader(baseUrl, result, uniqueErrorLogs.length);
   
   if (uniqueErrorLogs.length > 0) {
-    reportContent += generateErrorAnalysis(uniqueErrorLogs);
+    reportContent += generateErrorAnalysisSection(uniqueErrorLogs);
   } else {
     reportContent += `## Error Analysis\n\nNo errors found - All pages loaded successfully without issues.\n\n`;
   }
   
-  reportContent += generatePageDetails(results);
+  reportContent += generatePageDetailsSection(result);
 
   return reportContent;
 };
 
 /**
- * Build the report header section
+ * Build the report header with specified structure
  */
-const buildReportHeader = (baseUrl, totalPages, successfulPages, partialSuccessPages, failedPages, errorCount, averageLoadTime) => {
-  let header = `# Web Crawl Report\n\n`;
+const buildWebCrawlReportHeader = (baseUrl, result, errorCount) => {
+  let header = `# Web Crawl Report\n`;
   header += `**Base URL:** ${baseUrl}\n`;
-  header += `**Timestamp:** ${new Date().toISOString()}\n`;
-  header += `**Total Pages:** ${totalPages}\n`;
-  header += `**Successful:** ${successfulPages}\n`;
+  header += `**Timestamp:** ${result.timestamp || new Date().toISOString()}\n`;
+  header += `**Total Pages:** 1\n`;
   
-  if (partialSuccessPages > 0) {
-    header += `**Partial Success:** ${partialSuccessPages}\n`;
+  // Determine status counts
+  const status = result.status;
+  let successful = 0;
+  let partialSuccess = 0;
+  let failed = 0;
+  
+  if (status === 'success') {
+    successful = 1;
+  } else if (status === 'partial-success') {
+    partialSuccess = 1;
+  } else {
+    failed = 1;
   }
   
-  if (failedPages > 0) {
-    header += `**Failed:** ${failedPages}\n`;
-  }
+  header += `**Successful:** ${successful}\n`;
+  header += `**Partial Success:** ${partialSuccess}\n`;
+  header += `**Unique Errors Found:** ${errorCount}\n\n`;
   
-  header += `**Unique Errors Found:** ${errorCount}\n`;
-  
-  if (averageLoadTime > 0) {
-    header += `**Average Load Time:** ${averageLoadTime}ms (successful pages only)\n`;
-  }
-  
-  header += `\n`;
   return header;
 };
 
 /**
- * Generate detailed error analysis section
+ * Generate error analysis section
  */
-const generateErrorAnalysis = (uniqueErrorLogs) => {
-  let errorSection = `## Error Details\n\n`;
+const generateErrorAnalysisSection = (uniqueErrorLogs) => {
+  let errorSection = `## Error Analysis\n\n`;
 
   const errorsByType = {};
   uniqueErrorLogs.forEach(log => {
@@ -115,7 +106,7 @@ const generateErrorAnalysis = (uniqueErrorLogs) => {
     errorsByType[type].push(log);
   });
 
-  // ✅ Priority only for the four kept error types
+  // Priority order for error types
   const errorTypePriority = {
     'pageerror': 1,
     'javascript-error': 2,
@@ -135,9 +126,8 @@ const generateErrorAnalysis = (uniqueErrorLogs) => {
     
     errorSection += `### ${typeTitle} (${errors.length})\n\n`;
     
-    errors.slice(0, 10).forEach((log, i) => {
+    errors.forEach((log, i) => {
       errorSection += `**${i + 1}.** ${log.message}\n`;
-      if (log.pageUrl) errorSection += `   - Page: ${log.pageUrl}\n`;
       if (log.timestamp) errorSection += `   - Time: ${log.timestamp}\n`;
       if (log.status) errorSection += `   - HTTP Status: ${log.status}\n`;
       if (log.errorText) errorSection += `   - Details: ${log.errorText}\n`;
@@ -148,68 +138,53 @@ const generateErrorAnalysis = (uniqueErrorLogs) => {
       }
       errorSection += `\n`;
     });
-
-    if (errors.length > 10) {
-      errorSection += `*... and ${errors.length - 10} more ${errorType} errors*\n\n`;
-    }
   });
 
   return errorSection;
 };
 
 /**
- * Generate simplified page details (URL + status only)
+ * Generate page details section with specified structure
  */
-const generatePageDetails = (results) => {
+const generatePageDetailsSection = (result) => {
   let pageSection = `## Page Details\n\n`;
-
-  const resultsByDepth = {};
-  results.forEach(result => {
-    const depth = result.depth || 0;
-    if (!resultsByDepth[depth]) {
-      resultsByDepth[depth] = [];
-    }
-    resultsByDepth[depth].push(result);
-  });
-
-  const sortedDepths = Object.keys(resultsByDepth).sort((a, b) => parseInt(a) - parseInt(b));
-
-  sortedDepths.forEach(depth => {
-    const depthResults = resultsByDepth[depth];
-    pageSection += `### Depth ${depth} - ${depthResults.length} pages\n\n`;
-
-    depthResults.forEach((result, i) => {
-      const status = result.status === 'success' ? 'SUCCESS' :
-                    result.status === 'partial-success' ? 'PARTIAL' : 'FAILED';
-      
-      // ✅ Only show URL + status
-      pageSection += `**${i + 1}. ${result.url}**\n`;
-      pageSection += `   - Status: ${status}\n\n`;
-    });
-  });
+  pageSection += `### Depth 0 - 1 pages\n\n`;
+  
+  const url = result.url || result.originalUrl || 'Unknown URL';
+  const status = result.status;
+  
+  let statusText = 'FAILURE';
+  if (status === 'success') {
+    statusText = 'SUCCESS';
+  } else if (status === 'partial-success') {
+    statusText = 'PARTIAL';
+  }
+  
+  pageSection += `**1. ${url}**\n`;
+  pageSection += `   - Status: ${statusText}\n\n`;
 
   return pageSection;
 };
 
 /**
- * Generate a simple text summary for quick overview
+ * Generate a simple text summary for single page processing
  */
 const generateSimpleSummary = (baseUrl, results) => {
-  if (!results || !Array.isArray(results)) {
-    return `Error generating summary for ${baseUrl}: Invalid results data`;
+  if (!results || !Array.isArray(results) || results.length === 0) {
+    return `Error processing ${baseUrl}: No results data`;
   }
 
-  const totalErrorCount = results.reduce((sum, result) => sum + (result.errorCount || 0), 0);
-  const successfulPages = results.filter(r => r.status === 'success').length;
-  const failedPages = results.filter(r => r.status === 'failed').length;
+  const result = results[0];
+  const errorCount = result.errorCount || 0;
+  const status = result.status || 'unknown';
+  const loadTime = result.loadTime || 0;
   
-  return `Crawled ${results.length} pages from ${baseUrl}. ` +
-         `${successfulPages} successful, ${failedPages} failed, ${totalErrorCount} total errors found.`;
+  return `Processed ${baseUrl} - Status: ${status}, Load time: ${loadTime}ms, Errors: ${errorCount}`;
 };
 
 module.exports = {
   generateMarkdownReport,
   generateSimpleSummary,
-  generateErrorAnalysis,
-  generatePageDetails
+  generateErrorAnalysisSection,
+  generatePageDetailsSection
 };

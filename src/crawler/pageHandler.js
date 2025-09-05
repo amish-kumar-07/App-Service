@@ -1,215 +1,13 @@
-const { normalizeUrl, logWithContext } = require('../utils/logger');
+const { logWithContext } = require('../utils/logger');
 const ErrorTracker = require('./errorTracker');
 
-const extractLinks = async (page, baseUrl, sameOriginOnly = true) => {
-  if (!page || page.isClosed()) {
-    throw new Error('Page is not available for link extraction');
-  }
-
-  try {
-    const links = await page.evaluate((baseUrl, sameOriginOnly) => {
-      try {
-        const baseOrigin = new URL(baseUrl).origin;
-        const allLinks = new Set();
-        
-        // Extract all anchor tags with href
-        const anchors = Array.from(document.querySelectorAll('a[href]'));
-        console.log(`Found ${anchors.length} anchor tags on page`);
-        
-        anchors.forEach(anchor => {
-          try {
-            const href = anchor.getAttribute('href');
-            if (href && href.trim()) allLinks.add(href.trim());
-          } catch (e) {
-            // Skip individual problematic links
-          }
-        });
-        
-        // Get base URL for relative links
-        let documentBaseUrl = baseUrl;
-        try {
-          const baseElement = document.querySelector('base[href]');
-          if (baseElement) {
-            const baseHref = baseElement.getAttribute('href');
-            if (baseHref && baseHref.trim()) {
-              documentBaseUrl = baseHref.trim();
-            }
-          }
-        } catch (e) {
-          console.log('Error processing base element:', e.message);
-        }
-        
-        console.log(`Total unique raw links found: ${allLinks.size}`);
-        
-        // Process all collected links with error handling
-        const processedLinks = [];
-        for (const href of allLinks) {
-          if (!href || typeof href !== 'string') continue;
-          
-          const trimmedHref = href.trim();
-          if (!trimmedHref || trimmedHref === '#' || trimmedHref === '/' || trimmedHref === '.') continue;
-          
-          // Skip non-HTTP protocols
-          if (trimmedHref.toLowerCase().startsWith('javascript:') ||
-              trimmedHref.toLowerCase().startsWith('mailto:') ||
-              trimmedHref.toLowerCase().startsWith('tel:') ||
-              trimmedHref.toLowerCase().startsWith('ftp:')) {
-            continue;
-          }
-          
-          try {
-            let absoluteUrl;
-            
-            if (trimmedHref.startsWith('http://') || trimmedHref.startsWith('https://')) {
-              absoluteUrl = new URL(trimmedHref);
-            } else if (trimmedHref.startsWith('//')) {
-              absoluteUrl = new URL('https:' + trimmedHref);
-            } else {
-              absoluteUrl = new URL(trimmedHref, documentBaseUrl);
-            }
-            
-            // Origin filtering
-            if (sameOriginOnly && absoluteUrl.origin !== baseOrigin) {
-              continue;
-            }
-            
-            // File type filtering
-            const pathname = absoluteUrl.pathname.toLowerCase();
-            if (pathname.match(/\.(pdf|zip|exe|doc|docx|xls|xlsx|ppt|pptx|mp3|mp4|avi|mov|wmv|flv|jpg|jpeg|png|gif|svg|ico|css|js|xml|json|txt|csv)$/)) {
-              continue;
-            }
-            
-            // Path filtering
-            if (pathname.includes('/api/') ||
-                pathname.includes('/ajax/') ||
-                pathname.includes('/json/') ||
-                pathname.includes('/download/') ||
-                pathname.includes('/admin/') ||
-                pathname.includes('/login/') ||
-                pathname.includes('/logout/')) {
-              continue;
-            }
-            
-            processedLinks.push(absoluteUrl.href);
-          } catch (urlError) {
-            console.log(`Failed to process URL: ${trimmedHref}`, urlError.message);
-          }
-        }
-        
-        console.log(`After processing and filtering: ${processedLinks.length} valid links`);
-        return processedLinks;
-      } catch (error) {
-        console.error('Error in page.evaluate:', error.message);
-        return [];
-      }
-    }, baseUrl, sameOriginOnly);
-
-    if (!Array.isArray(links)) {
-      console.warn('Link extraction returned non-array result, defaulting to empty array');
-      return [];
-    }
-
-    // Normalize URLs with error handling
-    const uniqueLinks = [];
-    const seenLinks = new Set();
-    
-    for (const link of links) {
-      try {
-        const normalizedLink = normalizeUrl(link);
-        if (!seenLinks.has(normalizedLink)) {
-          seenLinks.add(normalizedLink);
-          uniqueLinks.push(normalizedLink);
-        }
-      } catch (normError) {
-        console.warn(`Failed to normalize URL: ${link}`);
-        // Add original URL if normalization fails
-        if (!seenLinks.has(link)) {
-          seenLinks.add(link);
-          uniqueLinks.push(link);
-        }
-      }
-    }
-
-    logWithContext(baseUrl, `Final extracted links: ${uniqueLinks.length} unique URLs`);
-    
-    if (uniqueLinks.length > 0 && uniqueLinks.length <= 3) {
-      logWithContext(baseUrl, `Sample links: ${uniqueLinks.join(', ')}`);
-    } else if (uniqueLinks.length > 3) {
-      logWithContext(baseUrl, `Sample links: ${uniqueLinks.slice(0, 3).join(', ')} (and ${uniqueLinks.length - 3} more)`);
-    }
-    
-    return uniqueLinks;
-  } catch (error) {
-    logWithContext(baseUrl, `Error extracting links: ${error.message}`, 'error');
-    return [];
-  }
-};
-
-const processSinglePageTask = async ({ page, data }) => {
-  // Handle test connectivity requests
-  if (data && data.test) {
-    return { status: 'test', message: 'Cluster connectivity test successful' };
-  }
-
-  // Validate input data
-  if (!data || typeof data !== 'object') {
-    return {
-      url: 'unknown',
-      status: 'failed',
-      errorCount: 1,
-      logs: [{
-        type: 'validation-error',
-        message: 'Invalid task data provided',
-        timestamp: new Date().toISOString(),
-        pageUrl: 'unknown'
-      }],
-      depth: 0,
-      extractedLinks: [],
-      navigationSuccessful: false
-    };
-  }
-
-  const { 
-    url, 
-    depth = 0, 
-    startUrl, 
-    crawlSameOriginOnly = true, 
-    maxPages = 1, 
-    crawlDepth = 2 
-  } = data;
-
-  if (!url || typeof url !== 'string') {
-    return {
-      url: url || 'invalid',
-      status: 'failed',
-      errorCount: 1,
-      logs: [{
-        type: 'validation-error',
-        message: 'URL is required and must be a string',
-        timestamp: new Date().toISOString(),
-        pageUrl: url || 'invalid'
-      }],
-      depth,
-      extractedLinks: [],
-      navigationSuccessful: false
-    };
-  }
-
-  if (!page) {
-    return {
-      url,
-      status: 'failed',
-      errorCount: 1,
-      logs: [{
-        type: 'page-error',
-        message: 'No page instance provided',
-        timestamp: new Date().toISOString(),
-        pageUrl: url
-      }],
-      depth,
-      extractedLinks: [],
-      navigationSuccessful: false
-    };
+/**
+ * Process a single page - simplified for shared browser architecture
+ * No link extraction, no crawling logic, just single page processing
+ */
+const processSinglePage = async (page, url, projectId) => {
+  if (!page || !url || !projectId) {
+    throw new Error('Page, URL, and projectId are required');
   }
 
   const errorTracker = new ErrorTracker();
@@ -222,35 +20,36 @@ const processSinglePageTask = async ({ page, data }) => {
       throw new Error('Page is already closed');
     }
 
-    // Basic page configuration with error handling
+    // Basic page configuration
     try {
-      page.setDefaultTimeout(25000); // Shorter for Basic Plan
+      page.setDefaultTimeout(25000);
       page.setDefaultNavigationTimeout(25000);
       await page.setViewport({ width: 1280, height: 720 });
 
-      // Set user agent with fallback
+      // Set user agent
       try {
         const browserVersion = await page.browser().version();
         await page.setUserAgent(`Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ${browserVersion} Safari/537.36`);
       } catch (uaError) {
-        console.warn(`Failed to set user agent: ${uaError.message}`);
+        console.warn(`[${projectId}] Failed to set user agent: ${uaError.message}`);
         await page.setUserAgent('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
       }
     } catch (configError) {
-      console.warn(`Page configuration warning: ${configError.message}`);
+      console.warn(`[${projectId}] Page configuration warning: ${configError.message}`);
     }
 
-    // Setup error handlers
+    // Setup error handlers for this specific page
     try {
       handlers = errorTracker.createPageErrorHandlers(page, url);
     } catch (handlerError) {
-      console.warn(`Error handler setup failed: ${handlerError.message}`);
+      console.warn(`[${projectId}] Error handler setup failed: ${handlerError.message}`);
     }
- 
-    logWithContext(url, `Processing at depth ${depth} in cluster task`);
+
+    logWithContext(`project:${projectId}`, `Processing single page: ${url}`);
 
     let navigationSuccessful = false;
-    
+    let finalUrl = url;
+
     try {
       const response = await page.goto(url, { 
         waitUntil: 'domcontentloaded',
@@ -270,81 +69,93 @@ const processSinglePageTask = async ({ page, data }) => {
         throw new Error('Page closed during navigation');
       }
 
-      const finalUrl = page.url();
+      finalUrl = page.url();
       if (finalUrl !== url) {
-        logWithContext(url, `Redirected to: ${finalUrl}`);
+        logWithContext(`project:${projectId}`, `Redirected to: ${finalUrl}`);
       }
 
       navigationSuccessful = true;
+      logWithContext(`project:${projectId}`, `Navigation successful`);
 
     } catch (navError) {
-      logWithContext(url, `Navigation failed: ${navError.message}`, 'warn');
+      logWithContext(`project:${projectId}`, `Navigation failed: ${navError.message}`, 'error');
       
-      // Special handling for homepage failures
-      if (startUrl && normalizeUrl(url) === normalizeUrl(startUrl)) {
-        return {
-          url,
-          status: 'failed',
-          errorCount: 1,
-          logs: [{
-            type: 'homepage-navigation-error',
-            message: `Homepage failed to load: ${navError.message}`,
-            timestamp: new Date().toISOString(),
-            pageUrl: url,
-            stack: navError.stack
-          }],
-          loadTime: Date.now() - startTime,
-          depth,
-          extractedLinks: [],
-          navigationSuccessful: false
-        };
-      }
+      errorTracker.addLog({
+        type: 'navigation-error',
+        message: `Navigation failed: ${navError.message}`,
+        timestamp: new Date().toISOString(),
+        pageUrl: url,
+        stack: navError.stack
+      });
     }
 
-    let extractedLinks = [];
+    // Extract basic page information if navigation was successful
+    let pageTitle = '';
+    let pageDescription = '';
+    let pageContent = '';
     
     if (navigationSuccessful && !page.isClosed()) {
       try {
         // Wait for page to stabilize
-        await new Promise(resolve => setTimeout(resolve, 1000)); // Reduced wait time
+        await new Promise(resolve => setTimeout(resolve, 2000));
 
-        // Determine if we should extract links
-        const shouldExtractLinks = maxPages > 1 && 
-                                 depth < (crawlDepth - 1) && 
-                                 !page.isClosed();
-        
-        if (shouldExtractLinks) {
+        // Extract basic page information
+        const pageInfo = await page.evaluate(() => {
           try {
-            extractedLinks = await extractLinks(page, url, crawlSameOriginOnly);
-            logWithContext(url, `Successfully extracted ${extractedLinks.length} links`);
+            const title = document.title || '';
             
-            // Limit links to prevent memory issues on Basic Plan
-            if (extractedLinks.length > 50) {
-              extractedLinks = extractedLinks.slice(0, 50);
-              logWithContext(url, `Limited to first 50 links for memory management`);
+            // Get meta description
+            const descMeta = document.querySelector('meta[name="description"]') ||
+                           document.querySelector('meta[property="og:description"]');
+            const description = descMeta ? descMeta.getAttribute('content') || '' : '';
+            
+            // Get first paragraph or heading text as basic content sample
+            let content = '';
+            const firstH1 = document.querySelector('h1');
+            const firstP = document.querySelector('p');
+            
+            if (firstH1 && firstH1.textContent) {
+              content += firstH1.textContent.trim() + '\n';
             }
-          } catch (linkError) {
-            logWithContext(url, `Link extraction failed: ${linkError.message}`, 'error');
-            errorTracker.addLog({
-              type: 'link-extraction-error',
-              message: `Failed to extract links: ${linkError.message}`,
-              pageUrl: url,
-              timestamp: new Date().toISOString(),
-              stack: linkError.stack
-            });
+            if (firstP && firstP.textContent) {
+              content += firstP.textContent.trim();
+            }
+            
+            // Limit content length
+            if (content.length > 500) {
+              content = content.substring(0, 500) + '...';
+            }
+            
+            return {
+              title: title.trim(),
+              description: description.trim(),
+              content: content.trim()
+            };
+          } catch (error) {
+            console.error('Error extracting page info:', error.message);
+            return {
+              title: '',
+              description: '',
+              content: ''
+            };
           }
-        } else {
-          logWithContext(url, `Skipping link extraction (maxPages=${maxPages}, depth=${depth}, crawlDepth=${crawlDepth})`);
-        }
+        });
 
-      } catch (processingError) {
-        logWithContext(url, `Error during page processing: ${processingError.message}`, 'error');
+        pageTitle = pageInfo.title;
+        pageDescription = pageInfo.description;
+        pageContent = pageInfo.content;
+
+        logWithContext(`project:${projectId}`, `Extracted page info: title="${pageTitle}", description length=${pageDescription.length}`);
+
+      } catch (extractError) {
+        logWithContext(`project:${projectId}`, `Error extracting page info: ${extractError.message}`, 'error');
+        
         errorTracker.addLog({
-          type: 'processing-error',
-          message: `Page processing failed: ${processingError.message}`,
+          type: 'extraction-error',
+          message: `Failed to extract page information: ${extractError.message}`,
           pageUrl: url,
           timestamp: new Date().toISOString(),
-          stack: processingError.stack
+          stack: extractError.stack
         });
       }
     }
@@ -355,20 +166,26 @@ const processSinglePageTask = async ({ page, data }) => {
                    navigationSuccessful ? 'partial-success' : 'failed';
 
     const result = {
-      url,
+      url: finalUrl,
+      originalUrl: url,
       status,
       errorCount,
       logs: errorTracker.getAllLogs(),
       loadTime,
-      depth,
-      extractedLinks,
-      navigationSuccessful
+      navigationSuccessful,
+      pageTitle,
+      pageDescription,
+      pageContent,
+      timestamp: new Date().toISOString(),
+      projectId
     };
 
+    logWithContext(`project:${projectId}`, `Page processing completed: ${status} (${loadTime}ms, ${errorCount} errors)`);
+    
     return result;
 
   } catch (criticalError) {
-    logWithContext(url, `Critical error in cluster task: ${criticalError.message}`, 'error');
+    logWithContext(`project:${projectId}`, `Critical error: ${criticalError.message}`, 'error');
 
     let errorMessage = criticalError.message;
     if (criticalError.message.includes('timeout')) {
@@ -380,8 +197,8 @@ const processSinglePageTask = async ({ page, data }) => {
     }
 
     errorTracker.addLog({
-      type: 'cluster-task-error',
-      message: `Failed to process in cluster: ${errorMessage}`,
+      type: 'critical-error',
+      message: `Critical processing error: ${errorMessage}`,
       pageUrl: url,
       timestamp: new Date().toISOString(),
       stack: criticalError.stack
@@ -394,71 +211,52 @@ const processSinglePageTask = async ({ page, data }) => {
       logs: errorTracker.getAllLogs(),
       error: errorMessage,
       loadTime: Date.now() - startTime,
-      depth,
-      extractedLinks: [],
-      navigationSuccessful: false
+      navigationSuccessful: false,
+      pageTitle: '',
+      pageDescription: '',
+      pageContent: '',
+      timestamp: new Date().toISOString(),
+      projectId
     };
   } finally {
-    // Cleanup handlers - safe for all contexts
+    // Cleanup handlers
     if (handlers && typeof handlers.cleanup === 'function') {
       try {
         handlers.cleanup();
       } catch (cleanupError) {
-        // Ignore cleanup errors
-        console.warn(`Handler cleanup warning for ${url}:`, cleanupError.message);
+        console.warn(`[${projectId}] Handler cleanup warning: ${cleanupError.message}`);
       }
     }
   }
 };
 
-const processSinglePage = async (
-  browser,
-  url,
-  depth,
-  baseOrigin,
-  sameOriginOnly = true,
-  retryCount = 0
-) => {
-  console.warn('processSinglePage called directly - consider using cluster task version');
-  
-  if (!browser) {
-    throw new Error('Browser instance is required');
+// Legacy compatibility - processSinglePageTask for any remaining cluster references
+const processSinglePageTask = async ({ page, data }) => {
+  if (data && data.test) {
+    return { status: 'test', message: 'Browser connectivity test successful' };
   }
+
+  const { url, projectId } = data || {};
   
-  let page = null;
-  try {
-    page = await browser.newPage();
-    
-    if (!page) {
-      throw new Error('Failed to create new page');
-    }
-    
-    const data = {
-      url,
-      depth,
-      startUrl: baseOrigin,
-      crawlSameOriginOnly: sameOriginOnly,
-      maxPages: 1, // Default for direct calls
-      crawlDepth: depth + 1
+  if (!url || !projectId) {
+    return {
+      url: url || 'unknown',
+      status: 'failed',
+      errorCount: 1,
+      logs: [{
+        type: 'validation-error',
+        message: 'URL and projectId are required',
+        timestamp: new Date().toISOString(),
+        pageUrl: url || 'unknown'
+      }],
+      navigationSuccessful: false
     };
-    
-    return await processSinglePageTask({ page, data });
-  } catch (error) {
-    console.error(`Error in processSinglePage: ${error.message}`);
-    throw error;
-  } finally {
-    if (page && !page.isClosed()) {
-      try {
-        await page.close();
-      } catch (closeError) {
-        console.warn(`Failed to close page: ${closeError.message}`);
-      }
-    }
   }
+
+  return await processSinglePage(page, url, projectId);
 };
 
 module.exports = {
   processSinglePage,
-  processSinglePageTask,
-  extractLinks
+  processSinglePageTask
 };
