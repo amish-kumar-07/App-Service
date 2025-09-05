@@ -1,0 +1,21 @@
+{
+  "name": "web-crawler-azure",
+  "version": "1.0.0",
+  "description": "Sequential web crawler optimized for Azure App Service",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "puppeteer": "^24.9.0",
+    "puppeteer-cluster": "^0.24.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.2"
+  },
+  "author": "Amish",
+  "license": "MIT"
+}
