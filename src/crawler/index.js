@@ -1,6 +1,6 @@
-const puppeteer = require('puppeteer');
-const { processSinglePage } = require('./pageHandler');
-const { logWithContext, logError } = require('../utils/logger');
+const puppeteer = require("puppeteer");
+const { processSinglePage } = require("./pageHandler");
+const { logWithContext, logError } = require("../utils/logger");
 
 /**
  * Shared Browser Manager - One browser for all users with concurrent processing
@@ -13,12 +13,50 @@ class SharedBrowserManager {
     this.isInitializing = false;
     this.initPromise = null;
     this.activeRequests = new Set(); // Track active processing requests
+    this.idleTimeout = null;
+    this.IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes idle timeout
+  }
+
+  /**
+   * Reset idle timer on any activity
+   */
+  resetIdleTimer() {
+    if (this.idleTimeout) {
+      clearTimeout(this.idleTimeout);
+    }
+
+    this.idleTimeout = setTimeout(() => {
+      if (
+        this.browser &&
+        this.activeTabs.size === 0 &&
+        this.activeRequests.size === 0
+      ) {
+        console.log(
+          "Browser idle timeout reached. Closing browser to free resources..."
+        );
+        this.cleanup().catch((err) => {
+          console.error("Error during idle shutdown:", err);
+        });
+      }
+    }, this.IDLE_TIMEOUT_MS);
+  }
+
+  /**
+   * Clear idle timer (called during cleanup or shutdown)
+   */
+  clearIdleTimer() {
+    if (this.idleTimeout) {
+      clearTimeout(this.idleTimeout);
+      this.idleTimeout = null;
+    }
   }
 
   /**
    * Initialize the shared browser instance
    */
   async initializeBrowser() {
+    this.resetIdleTimer(); // Reset timer on access
+
     if (this.browser && !this.browser.disconnected) {
       return this.browser;
     }
@@ -28,56 +66,57 @@ class SharedBrowserManager {
     }
 
     this.isInitializing = true;
-    
+
     try {
-      console.log('Initializing shared browser for Azure Basic Plan...');
-      
+      console.log("Initializing shared browser for Azure Basic Plan...");
+
       // Optimized Chrome args for Azure Basic Plan
       const chromeArgs = [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--no-first-run',
-        '--no-zygote',
-        '--single-process',
-        '--disable-background-timer-throttling',
-        '--disable-backgrounding-occluded-windows',
-        '--disable-renderer-backgrounding',
-        '--disable-features=TranslateUI,VizDisplayCompositor',
-        '--disable-extensions',
-        '--disable-default-apps',
-        '--disable-plugins',
-        '--disable-background-networking',
-        '--disable-crash-reporter',
-        '--disable-logging',
-        '--log-level=3',
-        '--no-default-browser-check',
-        '--ignore-certificate-errors',
-        '--ignore-ssl-errors',
-        '--disable-web-security',
-        '--memory-pressure-off',
-        '--max_old_space_size=512',
-        '--disable-background-mode',
-        '--disable-hang-monitor'
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-zygote",
+        "--single-process",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=TranslateUI,VizDisplayCompositor",
+        "--disable-extensions",
+        "--disable-default-apps",
+        "--disable-plugins",
+        "--disable-background-networking",
+        "--disable-crash-reporter",
+        "--disable-logging",
+        "--log-level=3",
+        "--no-default-browser-check",
+        "--ignore-certificate-errors",
+        "--ignore-ssl-errors",
+        "--disable-web-security",
+        "--memory-pressure-off",
+        "--max_old_space_size=512",
+        "--disable-background-mode",
+        "--disable-hang-monitor",
       ];
 
       this.initPromise = puppeteer.launch({
         headless: true,
         args: chromeArgs,
         timeout: 30000,
-        ignoreDefaultArgs: ['--enable-automation'],
-        executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome-stable'
+        ignoreDefaultArgs: ["--enable-automation"],
+        executablePath:
+          process.env.CHROME_BIN || "/usr/bin/google-chrome-stable",
       });
 
       this.browser = await this.initPromise;
-      
-      console.log('Shared browser initialized successfully');
+
+      console.log("Shared browser initialized successfully");
       console.log(`Browser version: ${await this.browser.version()}`);
 
       // Handle browser disconnect
-      this.browser.on('disconnected', () => {
-        console.warn('Browser disconnected, clearing state');
+      this.browser.on("disconnected", () => {
+        console.warn("Browser disconnected, clearing state");
         this.browser = null;
         this.activeTabs.clear();
         this.activeRequests.clear();
@@ -86,48 +125,57 @@ class SharedBrowserManager {
       });
 
       this.isInitializing = false;
+      this.resetIdleTimer(); // Reset after successful launch
       return this.browser;
-
     } catch (error) {
       this.isInitializing = false;
       this.initPromise = null;
-      console.error('Failed to initialize shared browser:', error.message);
+      console.error("Failed to initialize shared browser:", error.message);
       throw new Error(`Browser initialization failed: ${error.message}`);
     }
   }
 
   /**
-   * Create a new tab for concurrent processing
+   * Create a new tab with isolated session (emulating incognito)
    */
   async createProjectTab(projectId) {
     if (!projectId) {
-      throw new Error('ProjectId is required');
+      throw new Error("ProjectId is required");
     }
 
     // Ensure browser is ready
     await this.initializeBrowser();
 
     if (!this.browser || this.browser.disconnected) {
-      throw new Error('Browser is not available');
+      throw new Error("Browser is not available");
     }
 
     try {
-      // Create new tab for project
       const page = await this.browser.newPage();
-      
-      if (!page) {
-        throw new Error('Failed to create new tab');
-      }
 
-      // Store tab reference
+      // Emulate incognito: clear storage on page creation
+      await page.evaluateOnNewDocument(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+      });
+
+      // Disable cache
+      await page.setCacheEnabled(false);
+
+      // Store page reference
       this.activeTabs.set(projectId, page);
-      
-      logWithContext(`project:${projectId}`, `Created new tab (total active: ${this.activeTabs.size})`);
-      
-      return page;
 
+      logWithContext(
+        `project:${projectId}`,
+        `Created new isolated tab (total active: ${this.activeTabs.size})`
+      );
+
+      return page;
     } catch (error) {
-      console.error(`Failed to create tab for project ${projectId}:`, error.message);
+      console.error(
+        `Failed to create tab for project ${projectId}:`,
+        error.message
+      );
       throw new Error(`Tab creation failed: ${error.message}`);
     }
   }
@@ -142,18 +190,22 @@ class SharedBrowserManager {
 
     try {
       const page = this.activeTabs.get(projectId);
-      
+
       if (page && !page.isClosed()) {
         await page.close();
-        logWithContext(`project:${projectId}`, 'Tab closed successfully');
+        logWithContext(`project:${projectId}`, "Tab closed successfully");
       }
-      
-      this.activeTabs.delete(projectId);
-      logWithContext(`project:${projectId}`, `Tab cleanup completed (remaining: ${this.activeTabs.size})`);
 
+      this.activeTabs.delete(projectId);
+      logWithContext(
+        `project:${projectId}`,
+        `Tab cleanup completed (remaining: ${this.activeTabs.size})`
+      );
     } catch (error) {
-      console.error(`Error closing tab for project ${projectId}:`, error.message);
-      // Still remove from active tabs even if close failed
+      console.error(
+        `Error closing tab for project ${projectId}:`,
+        error.message
+      );
       this.activeTabs.delete(projectId);
     }
   }
@@ -162,37 +214,31 @@ class SharedBrowserManager {
    * Process single page for a project with concurrent support
    */
   async processPage(url, projectId) {
+    this.resetIdleTimer(); // Reset on new request
+
     if (!url || !projectId) {
-      throw new Error('URL and projectId are required');
+      throw new Error("URL and projectId are required");
     }
 
-    // Track this request as active
     this.activeRequests.add(projectId);
-
     let page = null;
-    
-    try {
-      // Create dedicated tab for this project (no reuse for concurrency)
-      page = await this.createProjectTab(projectId);
-      
-      // Process the single page
-      const result = await processSinglePage(page, url, projectId);
-      
-      return result;
 
+    try {
+      page = await this.createProjectTab(projectId);
+      const result = await processSinglePage(page, url, projectId);
+      return result;
     } catch (error) {
       logError(`project:${projectId}`, error, { url });
       throw error;
     } finally {
-      // Always clean up the tab after processing
       try {
         await this.closeProjectTab(projectId);
       } catch (cleanupError) {
         console.error(`Cleanup error for ${projectId}:`, cleanupError.message);
       }
-      
-      // Remove from active requests
+
       this.activeRequests.delete(projectId);
+      this.resetIdleTimer(); // Reset after task completion
     }
   }
 
@@ -200,61 +246,59 @@ class SharedBrowserManager {
    * Process multiple pages concurrently
    */
   async processPagesConcurrently(requests) {
+    this.resetIdleTimer(); // Reset on batch request
+
     if (!Array.isArray(requests) || requests.length === 0) {
       return [];
     }
 
-    console.log(`Starting concurrent processing of ${requests.length} requests`);
+    console.log(
+      `Starting concurrent processing of ${requests.length} requests`
+    );
 
-    // Process all requests in parallel using Promise.allSettled
-    const processingPromises = requests.map(({ url, projectId }) => {
-      return this.processPage(url, projectId).catch(error => {
-        // Return error result instead of throwing to maintain isolation
-        return {
-          url,
-          status: 'error',
-          error: error.message,
-          content: '',
-          metadata: {
-            title: 'Processing Failed',
-            timestamp: new Date().toISOString()
-          },
-          timing: {
-            start: new Date().toISOString(),
-            end: new Date().toISOString(),
-            duration: 0
-          }
-        };
-      });
-    });
+    const processingPromises = requests.map(({ url, projectId }) =>
+      this.processPage(url, projectId).catch((error) => ({
+        url,
+        status: "error",
+        error: error.message,
+        content: "",
+        metadata: {
+          title: "Processing Failed",
+          timestamp: new Date().toISOString(),
+        },
+        timing: {
+          start: new Date().toISOString(),
+          end: new Date().toISOString(),
+          duration: 0,
+        },
+      }))
+    );
 
-    // Wait for all requests to complete (success or failure)
     const results = await Promise.allSettled(processingPromises);
 
-    console.log(`Concurrent processing completed: ${requests.length} requests processed`);
+    console.log(
+      `Concurrent processing completed: ${requests.length} requests processed`
+    );
 
-    // Extract values from settled promises
     return results.map((result, index) => {
       const { url, projectId } = requests[index];
-      
-      if (result.status === 'fulfilled') {
+      if (result.status === "fulfilled") {
         return result.value;
       } else {
-        // Handle any unexpected promise rejections
         return {
           url,
-          status: 'error',
-          error: result.reason?.message || 'Unknown processing error',
-          content: '',
+          status: "error",
+          error: result.reason?.message || "Unknown processing error",
+          content: "",
           metadata: {
-            title: 'Processing Failed',
-            timestamp: new Date().toISOString()
+            title: "Processing Failed",
+            timestamp: new Date().toISOString(),
           },
           timing: {
             start: new Date().toISOString(),
             end: new Date().toISOString(),
-            duration: 0
-          }
+            duration: 0,
+          },
         };
       }
     });
@@ -270,7 +314,7 @@ class SharedBrowserManager {
       activeRequests: this.activeRequests.size,
       isInitializing: this.isInitializing,
       tabProjects: Array.from(this.activeTabs.keys()),
-      requestProjects: Array.from(this.activeRequests)
+      requestProjects: Array.from(this.activeRequests),
     };
   }
 
@@ -278,49 +322,46 @@ class SharedBrowserManager {
    * Clean up all tabs and browser
    */
   async cleanup() {
-    console.log('Starting browser cleanup...');
-    
-    // Close all active tabs
+    this.clearIdleTimer(); // Stop idle timer
+
+    console.log("Starting browser cleanup...");
+
     const tabClosePromises = [];
     for (const [projectId, page] of this.activeTabs) {
       tabClosePromises.push(
-        this.closeProjectTab(projectId).catch(error => 
+        this.closeProjectTab(projectId).catch((error) =>
           console.error(`Error closing tab for ${projectId}:`, error.message)
         )
       );
     }
-    
+
     await Promise.allSettled(tabClosePromises);
-    
-    // Close browser
+
     if (this.browser && !this.browser.disconnected) {
       try {
         await this.browser.close();
-        console.log('Shared browser closed successfully');
+        console.log("Shared browser closed successfully");
       } catch (error) {
-        console.error('Error closing browser:', error.message);
+        console.error("Error closing browser:", error.message);
       }
     }
-    
-    // Reset state
+
     this.browser = null;
     this.activeTabs.clear();
     this.activeRequests.clear();
     this.isInitializing = false;
     this.initPromise = null;
-    
-    console.log('Browser cleanup completed');
+
+    console.log("Browser cleanup completed");
   }
 
   /**
    * Force restart browser (recovery mechanism)
    */
   async restartBrowser() {
-    console.log('Restarting shared browser...');
-    
+    console.log("Restarting shared browser...");
     await this.cleanup();
-    
-    // Force garbage collection if available
+
     if (global.gc) {
       try {
         global.gc();
@@ -328,13 +369,11 @@ class SharedBrowserManager {
         // Ignore GC errors
       }
     }
-    
-    // Small delay before restart
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    
+
+    await new Promise((resolve) => setTimeout(resolve, 1000));
     await this.initializeBrowser();
-    
-    console.log('Browser restart completed');
+    this.resetIdleTimer(); // Reset timer after restart
+    console.log("Browser restart completed");
   }
 }
 
@@ -348,18 +387,17 @@ const crawlWebsite = async (options, projectId) => {
   const { url } = options || {};
 
   if (!url) {
-    throw new Error('URL is required');
+    throw new Error("URL is required");
   }
 
   if (!projectId) {
-    throw new Error('ProjectId is required');
+    throw new Error("ProjectId is required");
   }
 
-  // Validate URL
   try {
     const urlObj = new URL(url);
-    if (!['http:', 'https:'].includes(urlObj.protocol)) {
-      throw new Error('URL must use HTTP or HTTPS protocol');
+    if (!["http:", "https:"].includes(urlObj.protocol)) {
+      throw new Error("URL must use HTTP or HTTPS protocol");
     }
   } catch (error) {
     throw new Error(`Invalid URL: ${error.message}`);
@@ -368,30 +406,31 @@ const crawlWebsite = async (options, projectId) => {
   console.log(`[${projectId}] Processing single page: ${url}`);
 
   try {
-    // Process single page using shared browser with concurrent support
     const result = await browserManager.processPage(url, projectId);
-    
     console.log(`[${projectId}] Page processing completed: ${result.status}`);
-    
-    // Return as array for compatibility with existing report generation
     return [result];
-
   } catch (error) {
-    console.error(`[${projectId}] Critical error during page processing:`, error.message);
-    
-    // Attempt browser recovery on critical errors
-    if (error.message.includes('Browser') || 
-        error.message.includes('Target closed') ||
-        error.message.includes('Session closed')) {
-      
+    console.error(
+      `[${projectId}] Critical error during page processing:`,
+      error.message
+    );
+
+    if (
+      error.message.includes("Browser") ||
+      error.message.includes("Target closed") ||
+      error.message.includes("Session closed")
+    ) {
       console.log(`[${projectId}] Attempting browser recovery...`);
       try {
         await browserManager.restartBrowser();
       } catch (recoveryError) {
-        console.error(`[${projectId}] Browser recovery failed:`, recoveryError.message);
+        console.error(
+          `[${projectId}] Browser recovery failed:`,
+          recoveryError.message
+        );
       }
     }
-    
+
     throw error;
   }
 };
@@ -401,20 +440,16 @@ const crawlWebsite = async (options, projectId) => {
  */
 const crawlWebsiteConcurrent = async (requests) => {
   if (!Array.isArray(requests) || requests.length === 0) {
-    throw new Error('Requests array is required');
+    throw new Error("Requests array is required");
   }
 
-  // Validate all requests
-  for (const request of requests) {
-    const { url, projectId } = request;
-    
+  for (const { url, projectId } of requests) {
     if (!url || !projectId) {
-      throw new Error('Each request must have url and projectId');
+      throw new Error("Each request must have url and projectId");
     }
-
     try {
       const urlObj = new URL(url);
-      if (!['http:', 'https:'].includes(urlObj.protocol)) {
+      if (!["http:", "https:"].includes(urlObj.protocol)) {
         throw new Error(`Invalid URL protocol: ${url}`);
       }
     } catch (error) {
@@ -425,33 +460,72 @@ const crawlWebsiteConcurrent = async (requests) => {
   console.log(`Starting concurrent processing of ${requests.length} pages`);
 
   try {
-    // Process all pages concurrently
     const results = await browserManager.processPagesConcurrently(requests);
-    
     console.log(`Concurrent processing completed: ${results.length} results`);
-    
     return results;
-
   } catch (error) {
-    console.error('Critical error during concurrent processing:', error.message);
-    
-    // Attempt browser recovery on critical errors
-    if (error.message.includes('Browser') || 
-        error.message.includes('Target closed') ||
-        error.message.includes('Session closed')) {
-      
-      console.log('Attempting browser recovery after concurrent processing error...');
+    console.error(
+      "Critical error during concurrent processing:",
+      error.message
+    );
+
+    if (
+      error.message.includes("Browser") ||
+      error.message.includes("Target closed") ||
+      error.message.includes("Session closed")
+    ) {
+      console.log(
+        "Attempting browser recovery after concurrent processing error..."
+      );
       try {
         await browserManager.restartBrowser();
       } catch (recoveryError) {
-        console.error('Browser recovery failed:', recoveryError.message);
+        console.error("Browser recovery failed:", recoveryError.message);
       }
     }
-    
+
     throw error;
   }
 };
 
+const takescreenshot = async (url, projectId) => {
+  if (!url) throw new Error('URL is required');
+  if (!projectId) throw new Error('ProjectId is required');
+
+  browserManager.resetIdleTimer();
+  let page = null;
+
+  try {
+    // Use the shared browser manager to create a tab
+    page = await browserManager.createProjectTab(projectId);
+    
+    // Navigate to URL with robust error handling
+    await page.goto(url, {
+      waitUntil: 'networkidle2',
+      timeout: 30000,
+    });
+
+    // Take full page screenshot
+    const screenshot = await page.screenshot({
+      type: 'png'
+    });
+
+    logWithContext(`screenshot:${projectId}`, `Screenshot taken for ${url}`);
+    return screenshot;
+
+  } catch (error) {
+    logError(`screenshot:${projectId}`, error, { url });
+    throw new Error(`Screenshot failed: ${error.message}`);
+  } finally {
+    // Clean up the tab - this maintains isolation
+    try {
+      await browserManager.closeProjectTab(projectId);
+    } catch (cleanupError) {
+      console.error(`Cleanup error for ${projectId}:`, cleanupError.message);
+    }
+    browserManager.resetIdleTimer();
+  }
+};
 /**
  * Health check function
  */
@@ -467,13 +541,14 @@ const shutdown = async () => {
 };
 
 // Handle process termination
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
-process.on('SIGQUIT', shutdown);
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+process.on("SIGQUIT", shutdown);
 
 module.exports = {
   crawlWebsite,
   crawlWebsiteConcurrent,
   getBrowserStatus,
-  shutdown
+  shutdown,
+  takescreenshot
 };

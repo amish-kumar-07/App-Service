@@ -1,8 +1,15 @@
 // src/routes/crawlRoute.js
 
 const express = require('express');
-const { crawlWebsite, getBrowserStatus } = require('../crawler');
+const { crawlWebsite, getBrowserStatus , takescreenshot} = require('../crawler');
 const { generateMarkdownReport, generateSimpleSummary } = require('../reports/markdownReport');
+const sharp = require('sharp');
+const { BlobServiceClient } = require('@azure/storage-blob');
+
+// Use your actual storage account connection string
+const AZURE_CONNECTION_STRING = process.env.AZURE_STORAGE_CONNECTION_STRING;
+const containerName = "screenshots"; // Container name, not account name
+const blobServiceClient = BlobServiceClient.fromConnectionString(AZURE_CONNECTION_STRING);
 
 const router = express.Router();
 
@@ -59,6 +66,52 @@ router.post('/crawl', (req, res) => {
   // Process the request asynchronously without blocking other requests
   processRequestAsync(url, projectId, res);
 });
+
+
+/**
+ * POST /screenshot
+ * Simple screenshot endpoint
+ */
+router.post('/screenshot', async (req, res) => {
+  const { url, projectId } = req.body;
+
+  if (!url) {
+    return res.status(400).json({ error: "URL is required" });
+  }
+  if (!projectId) {
+    return res.status(400).json({ error: "projectId is required" });
+  }
+
+  try {
+    const containerClient = blobServiceClient.getContainerClient(containerName);
+    
+    await containerClient.createIfNotExists({
+      access: 'blob'
+    });
+
+    const screenshot = await takescreenshot(url, projectId);
+    
+    // Convert PNG to WebP using sharp
+    const webpBuffer = await sharp(screenshot)
+      .webp({ quality: 80 }) // Adjust quality as needed
+      .toBuffer();
+
+    const blobName = `${projectId}/${Date.now()}.webp`;
+    const blockBlobClient = containerClient.getBlockBlobClient(blobName);
+
+    await blockBlobClient.upload(webpBuffer, webpBuffer.length, {
+      blobHTTPHeaders: { blobContentType: 'image/webp' }
+    });
+
+    res.json({ 
+      screenshotUrl: blockBlobClient.url 
+    });
+  } catch (error) {
+    console.error(`[${projectId}] Screenshot failed:`, error.message);
+    res.status(500).json({ error: "Failed to take screenshot" });
+  }
+});
+
 
 /**
  * Async request processor - enables true concurrency

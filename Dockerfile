@@ -44,6 +44,7 @@ ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome-stable
 ENV CHROME_BIN=/usr/bin/google-chrome-stable
 ENV NODE_ENV=production
+ENV AZURE_CONTAINER_NAME=
 
 # Create app directory
 WORKDIR /app
